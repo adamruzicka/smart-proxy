@@ -31,7 +31,7 @@ end
 
 ::Proxy::Settings::SETTINGS_PATH = File.join(__dir__, 'settings.yml.test')
 
-# Starts up a real smart proxy instance under WEBrick
+# Starts up a real smart proxy instance under Falcon
 # Use sparingly.  API tests should use rack-test etc.
 module Proxy::IntegrationTestCase
   include Proxy::Log
@@ -41,19 +41,25 @@ module Proxy::IntegrationTestCase
   end
 
   def launch(protocol: 'https', plugins: [], settings: {})
-    port = 0
     # Pin tls_ciphers to OpenSSL defaults unless a test overrides it, so HTTPS
     # integration tests don't depend on the host's crypto-policies/OpenSSL
     # combination (tests shouldn't rely on where they happen to run).
     default_settings = (protocol == 'https') ? { tls_ciphers: '' } : {}
-    @settings = Proxy::Settings::Global.new(default_settings.merge(settings).merge("#{protocol}_port" => port))
+    default_settings = default_settings.merge(settings)
+    # Use a random available port for testing (Falcon can't bind to port 0)
+    require 'socket'
+    test_port = TCPServer.open(0) { |s| s.addr[1] }
+    default_settings["#{protocol}_port"] = test_port
+    @settings = Proxy::Settings::Global.new(default_settings)
     @t = Thread.new do
       launcher = Proxy::Launcher.new(@settings)
-      app = launcher.public_send("#{protocol}_app", port, plugins)
-      server = launcher.webrick_server(app.merge(AccessLog: [Logger.new('/dev/null')]), ['localhost'], port)
-      # Read back the actual port it bound to
-      @settings["#{protocol}_port"] = server.listeners[0].addr[1]
-      server.start
+      app = launcher.public_send("#{protocol}_app", test_port, plugins)
+      server = launcher.falcon_server(app, ['localhost'], test_port)
+
+      # Run server in async reactor (using fibers)
+      Async do
+        server.run
+      end
     end
     Timeout.timeout(2) do
       sleep(0.1) until can_connect?('localhost', @settings["#{protocol}_port"])

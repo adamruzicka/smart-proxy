@@ -11,6 +11,7 @@ module ::Proxy::Settings
       :system_logging_pattern => '%m',
       :log_level => "INFO",
       :forward_verify => true,
+      :http_server_type => 'webrick',
       :bind_host => ["*"],
       :log_buffer => 2000,
       :log_buffer_errors => 1000,

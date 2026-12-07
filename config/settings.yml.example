@@ -56,6 +56,8 @@
 # host and ports configuration
 # an array of interfaces to bind ports to (possible values: *, localhost, 0.0.0.0)
 #:bind_host: ['*']
+# HTTP server implementation to use. Valid values: 'webrick', 'falcon'.
+#:http_server_type: webrick
 # http is disabled by default. To enable, uncomment 'http_port' setting
 #:http_port: 8000
 # https is enabled if certificate, CA certificate, and private key are present in locations specifed by

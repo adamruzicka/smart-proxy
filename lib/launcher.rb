@@ -1,3 +1,4 @@
+require 'ipaddr'
 require 'openssl'
 require 'proxy/log'
 
@@ -12,6 +13,10 @@ require 'proxy/settings'
 require 'proxy/signal_handler'
 require 'proxy/log_buffer/trace_decorator'
 require 'sd_notify'
+require 'async'
+require 'async/http/endpoint'
+require 'falcon/server'
+require 'protocol/rack'
 
 CRYPTO_POLICIES_CONFIG = '/etc/crypto-policies/back-ends/opensslcnf.config'.freeze
 TLS_MIN_VERSION_MAP = {
@@ -222,6 +227,17 @@ module Proxy
       raise e
     end
 
+    def normalize_bind_host(host)
+      return '0.0.0.0' if host == '*'
+
+      begin
+        addr = IPAddr.new(host)
+        addr.ipv6? ? "[#{addr}]" : addr.to_s
+      rescue IPAddr::InvalidAddressError
+        host
+      end
+    end
+
     def webrick_server(app, addresses, port)
       server = ::WEBrick::HTTPServer.new(app)
       begin
@@ -231,18 +247,42 @@ module Proxy
       end
       server.mount "/", WEBRICK_HANDLER, app[:app]
 
-      # WEBrick 1.9.x does not support :SSLMinVersion in its config hash, so we
-      # apply min_version= directly on the SSL context after WEBrick creates it.
-      # This patch should be removed once WEBrick adds support for :SSLMinVersion.
-      #
-      # :SSLCiphers is passed to SSL_CTX_set_cipher_list(), covering TLS 1.0–1.2.
-      # :SSLCiphersuites is applied here via SSL_CTX_set_ciphersuites() for TLS 1.3.
       if app[:SSLEnable]
         server.ssl_context.min_version = app[:SSLMinVersion] if app[:SSLMinVersion]
         server.ssl_context.ciphersuites = app[:SSLCiphersuites] if app[:SSLCiphersuites]
       end
 
       server
+    end
+
+    def falcon_server(app, host, port)
+      rack_app = app[:app]
+      normalized_host = normalize_bind_host(host)
+
+      endpoint = Async::HTTP::Endpoint.parse("http://#{normalized_host}:#{port}")
+
+      if app[:SSLEnable]
+        ssl_context = OpenSSL::SSL::SSLContext.new
+        ssl_context.cert = app[:SSLCertificate]
+        ssl_context.key = app[:SSLPrivateKey]
+        ssl_context.ca_file = app[:SSLCACertificateFile]
+        ssl_context.extra_chain_cert = app[:SSLExtraChainCert] if app[:SSLExtraChainCert]
+        ssl_context.min_version = app[:SSLMinVersion] if app[:SSLMinVersion]
+        begin
+          ssl_context.ciphers = app[:SSLCiphers] if app[:SSLCiphers]
+        rescue OpenSSL::SSL::SSLError => e
+          raise "Invalid tls_ciphers value '#{app[:SSLCiphers]}': #{e.message}"
+        end
+        ssl_context.ciphersuites = app[:SSLCiphersuites] if app[:SSLCiphersuites]
+        ssl_context.options = app[:SSLOptions]
+        ssl_context.verify_mode = app[:SSLVerifyClient]
+
+        endpoint = Async::HTTP::Endpoint.parse("https://#{normalized_host}:#{port}", ssl_context: ssl_context)
+      end
+
+      middleware = Protocol::Rack::Adapter.new(rack_app)
+
+      Falcon::Server.new(middleware, endpoint)
     end
 
     def launch
@@ -253,14 +293,39 @@ module Proxy
 
       http_app = http_app(settings.http_port)
       https_app = https_app(settings.https_port)
-      install_webrick_callback!(http_app, https_app)
 
-      t1 = Thread.new { webrick_server(https_app, settings.bind_host, settings.https_port).start } unless https_app.nil?
-      t2 = Thread.new { webrick_server(http_app, settings.bind_host, settings.http_port).start } unless http_app.nil?
-
-      Proxy::SignalHandler.install_traps
-
-      (t1 || t2).join
+      case settings.http_server_type
+      when 'webrick'
+        install_webrick_callback!(http_app, https_app)
+        t1 = Thread.new { webrick_server(https_app, settings.bind_host, settings.https_port).start } unless https_app.nil?
+        t2 = Thread.new { webrick_server(http_app, settings.bind_host, settings.http_port).start } unless http_app.nil?
+        Proxy::SignalHandler.install_traps
+        (t1 || t2).join
+      when 'falcon'
+        servers = []
+        unless https_app.nil?
+          settings.bind_host.each do |host|
+            servers << falcon_server(https_app, host, settings.https_port)
+          end
+        end
+        unless http_app.nil?
+          settings.bind_host.each do |host|
+            servers << falcon_server(http_app, host, settings.http_port)
+          end
+        end
+        Proxy::SignalHandler.install_traps
+        launched(servers)
+        Async do |task|
+          server_tasks = servers.map do |server|
+            task.async do
+              server.run
+            end
+          end
+          server_tasks.each(&:wait)
+        end
+      else
+        raise "Unknown http_server_type: #{settings.http_server_type}"
+      end
     rescue SignalException => e
       logger.debug("Caught #{e}. Exiting")
       raise
@@ -284,12 +349,10 @@ module Proxy
     def install_webrick_callback!(*apps)
       apps.compact!
 
-      # track how many webrick apps are still starting up
       @pending_webrick = apps.size
       @pending_webrick_lock = Mutex.new
 
       apps.each do |app|
-        # add a callback to each server, decrementing the pending counter
         app[:StartCallback] = lambda do
           @pending_webrick_lock.synchronize do
             @pending_webrick -= 1
@@ -306,7 +369,7 @@ module Proxy
 
     def base_app_settings
       {
-        :server => :webrick,
+        :server => :falcon,
         :DoNotListen => true,
         :ServerSoftware => "foreman-proxy/#{Proxy::VERSION}",
         :daemonize => false,
